@@ -343,6 +343,15 @@ app.patch('/users/:id', myLogger, verifyToken, verifyAdmin, async (req, res) => 
 // ========================
 // EVENTS ENDPOINTS
 // ========================
+function isUpcomingEventDate(dateStr) {
+  if (!dateStr) return true;
+  const parsed = new Date(dateStr);
+  if (Number.isNaN(parsed.getTime())) return true;
+  const todayStart = new Date();
+  todayStart.setHours(0, 0, 0, 0);
+  return parsed.getTime() >= todayStart.getTime();
+}
+
 function normalizeEvent(doc) {
   if (!doc) return null;
   const tiers = Array.isArray(doc.tiers) ? doc.tiers : [];
@@ -387,6 +396,8 @@ app.get('/events', myLogger, async (req, res, next) => {
       sort,
       hideSoldOut,
       publicOnly,
+      upcomingOnly,
+      limit,
     } = req.query;
 
     const query = {};
@@ -398,7 +409,7 @@ app.get('/events', myLogger, async (req, res, next) => {
     }
 
     if (category && category !== 'All categories') {
-      query.category = category;
+      query.category = { $regex: `^${String(category).replace(/s$/i, '')}`, $options: 'i' };
     }
     if (city && city !== 'All cities') {
       query.city = city;
@@ -411,12 +422,17 @@ app.get('/events', myLogger, async (req, res, next) => {
         { name: { $regex: search, $options: 'i' } },
         { venue: { $regex: search, $options: 'i' } },
         { category: { $regex: search, $options: 'i' } },
+        { city: { $regex: search, $options: 'i' } },
         { organizerName: { $regex: search, $options: 'i' } },
       ];
     }
 
     const docs = await eventsCollection.find(query).sort({ createdAt: -1 }).toArray();
     let normalized = docs.map(normalizeEvent);
+
+    if (upcomingOnly === 'true') {
+      normalized = normalized.filter((ev) => isUpcomingEventDate(ev.date));
+    }
 
     if (hideSoldOut === 'true') {
       normalized = normalized.filter((ev) => ev.remainingSeats > 0 && ev.status !== 'Sold out');
@@ -428,6 +444,11 @@ app.get('/events', myLogger, async (req, res, next) => {
       normalized.sort((a, b) => b.minPrice - a.minPrice);
     } else if (sort === 'Soonest first') {
       normalized.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+    }
+
+    const parsedLimit = Number(limit);
+    if (parsedLimit > 0) {
+      normalized = normalized.slice(0, parsedLimit);
     }
 
     res.status(200).json(normalized);
@@ -997,15 +1018,26 @@ app.patch('/bookings/:id', myLogger, verifyToken, async (req, res) => {
       return res.status(400).json({ message: 'Invalid booking ID' });
     }
 
+    const existing = await bookingsCollection.findOne({ _id: new ObjectId(id) });
+    if (!existing) {
+      return res.status(404).json({ message: 'Booking not found' });
+    }
+
+    if (
+      req.user?.role === 'attendee' &&
+      status === 'Cancelled' &&
+      (existing.status === 'Approved' || existing.status === 'Completed')
+    ) {
+      return res.status(403).json({
+        message: 'Approved bookings cannot be cancelled after organizer approval.',
+      });
+    }
+
     const updated = await bookingsCollection.findOneAndUpdate(
       { _id: new ObjectId(id) },
       { $set: { status, updatedAt: new Date() } },
       { returnDocument: 'after' }
     );
-
-    if (!updated) {
-      return res.status(404).json({ message: 'Booking not found' });
-    }
 
     await paymentsCollection.updateOne(
       { bookingId: id },
@@ -1298,6 +1330,59 @@ app.get('/attendee/overview', myLogger, verifyToken, verifyAttendee, async (req,
     });
   } catch (error) {
     res.status(500).json({ message: 'Failed to load attendee overview', error: error.message });
+  }
+});
+
+// ========================
+// PROFILE ENDPOINTS
+// ========================
+app.get('/profile', myLogger, verifyToken, async (req, res) => {
+  try {
+    res.status(200).json({
+      _id: req.user._id,
+      name: req.user.name || '',
+      email: req.user.email || '',
+      image: req.user.image || '',
+      mobile: req.user.mobile || '',
+      role: req.user.role || 'attendee',
+    });
+  } catch (error) {
+    res.status(500).json({ message: 'Failed to load profile', error: error.message });
+  }
+});
+
+app.patch('/profile', myLogger, verifyToken, async (req, res) => {
+  try {
+    const updates = { updatedAt: new Date() };
+    if (req.body.name !== undefined) updates.name = String(req.body.name).trim();
+    if (req.body.image !== undefined) updates.image = String(req.body.image).trim();
+    if (req.body.mobile !== undefined) updates.mobile = String(req.body.mobile).trim();
+
+    const orFilters = [{ email: req.user.email }, { _id: req.user._id }];
+    if (ObjectId.isValid(req.user._id)) {
+      orFilters.unshift({ _id: new ObjectId(req.user._id) });
+    }
+
+    const updated = await userCollection.findOneAndUpdate(
+      { $or: orFilters },
+      { $set: updates },
+      { returnDocument: 'after' }
+    );
+
+    if (!updated) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+
+    res.status(200).json({
+      _id: updated._id.toString(),
+      name: updated.name || '',
+      email: updated.email || '',
+      image: updated.image || '',
+      mobile: updated.mobile || '',
+      role: (updated.role || 'attendee').toLowerCase(),
+    });
+  } catch (error) {
+    res.status(500).json({ message: 'Failed to update profile', error: error.message });
   }
 });
 
