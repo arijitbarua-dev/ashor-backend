@@ -29,6 +29,7 @@ const userCollection = database.collection("user");
 const eventsCollection = database.collection("events");
 const bookingsCollection = database.collection("bookings");
 const paymentsCollection = database.collection("payments");
+const inFlightStripeConfirms = new Map();
 
 app.get('/', (req, res) => {
   res.send('Hello World!');
@@ -436,11 +437,86 @@ app.get('/bookings', async (req, res) => {
     }
 
     const bookings = await bookingsCollection.find(query).sort({ createdAt: -1 }).toArray();
+    const eventIds = Array.from(
+      new Set(
+        bookings
+          .map((b) => b.eventId)
+          .filter((id) => id && ObjectId.isValid(id))
+      )
+    ).map((id) => new ObjectId(id));
+
+    const eventDocs = eventIds.length
+      ? await eventsCollection.find({ _id: { $in: eventIds } }).toArray()
+      : [];
+    const eventMap = new Map(eventDocs.map((e) => [e._id.toString(), e]));
+
     res.status(200).json(
-      bookings.map((b) => ({ ...b, _id: b._id.toString() }))
+      bookings.map((b) => {
+        const ev = eventMap.get(b.eventId);
+        return {
+          ...b,
+          _id: b._id.toString(),
+          eventDate: ev?.date || '',
+          eventStarts: ev?.starts || '',
+          eventVenue: ev?.venue || '',
+          eventCity: ev?.city || '',
+          posterUrl: ev?.posterUrl || '',
+          organizerName: ev?.organizerName || '',
+        };
+      })
     );
   } catch (error) {
     res.status(500).json({ message: 'Failed to fetch bookings', error: error.message });
+  }
+});
+
+app.get('/bookings/check-existing', async (req, res) => {
+  try {
+    const { eventId, attendeeEmail } = req.query;
+    if (!eventId || !attendeeEmail) {
+      return res.status(200).json({ booked: false });
+    }
+    const existing = await bookingsCollection.findOne({
+      eventId: String(eventId),
+      attendeeEmail: String(attendeeEmail),
+      status: { $in: ['Paid', 'Approved', 'Completed'] },
+    });
+    res.status(200).json({
+      booked: Boolean(existing),
+      booking: existing ? { ...existing, _id: existing._id.toString() } : null,
+    });
+  } catch (error) {
+    res.status(500).json({ message: 'Failed to check existing booking', error: error.message });
+  }
+});
+
+app.get('/bookings/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ message: 'Invalid booking ID' });
+    }
+    const booking = await bookingsCollection.findOne({ _id: new ObjectId(id) });
+    if (!booking) {
+      return res.status(404).json({ message: 'Booking not found' });
+    }
+    const ev =
+      booking.eventId && ObjectId.isValid(booking.eventId)
+        ? await eventsCollection.findOne({ _id: new ObjectId(booking.eventId) })
+        : null;
+    res.status(200).json({
+      ...booking,
+      _id: booking._id.toString(),
+      eventDate: ev?.date || '',
+      eventStarts: ev?.starts || '',
+      eventVenue: ev?.venue || '',
+      eventCity: ev?.city || '',
+      posterUrl: ev?.posterUrl || '',
+      organizerName: ev?.organizerName || '',
+      category: ev?.category || '',
+    });
+  } catch (error) {
+    res.status(500).json({ message: 'Failed to fetch booking', error: error.message });
   }
 });
 
@@ -459,6 +535,20 @@ app.post('/bookings', async (req, res) => {
     }
 
     const qty = Math.min(6, Math.max(1, Number(quantity) || 1));
+
+    if (attendeeEmail) {
+      const alreadyBooked = await bookingsCollection.findOne({
+        eventId: String(eventId),
+        attendeeEmail: String(attendeeEmail),
+        status: { $in: ['Paid', 'Approved', 'Completed'] },
+      });
+      if (alreadyBooked) {
+        return res.status(409).json({
+          message: 'You have already purchased a ticket for this event.',
+        });
+      }
+    }
+
     const eventDoc = await eventsCollection.findOne({ _id: new ObjectId(eventId) });
     if (!eventDoc || eventDoc.status !== 'Live') {
       return res.status(404).json({ message: 'Approved event not found' });
@@ -510,9 +600,14 @@ app.post('/bookings', async (req, res) => {
 
     // Increment tier sold count
     tiers[tierIndex].sold = (Number(selectedTier.sold) || 0) + qty;
+    const totalSeats = tiers.reduce((sum, t) => sum + (Number(t.seats) || 0), 0);
+    const totalSold = tiers.reduce((sum, t) => sum + (Number(t.sold) || 0), 0);
+    const nextEventStatus =
+      totalSeats > 0 && totalSold >= totalSeats ? 'Sold out' : eventDoc.status;
+
     await eventsCollection.updateOne(
       { _id: eventDoc._id },
-      { $set: { tiers, updatedAt: new Date() } }
+      { $set: { tiers, status: nextEventStatus, updatedAt: new Date() } }
     );
 
     // Record payment
@@ -532,6 +627,166 @@ app.post('/bookings', async (req, res) => {
     res.status(201).json({ ...bookingDoc, _id: bookingResult.insertedId.toString() });
   } catch (error) {
     res.status(500).json({ message: 'Failed to create booking', error: error.message });
+  }
+});
+
+app.post('/bookings/stripe-confirm', async (req, res) => {
+  try {
+    const {
+      stripeSessionId,
+      stripePaymentIntentId,
+      eventId,
+      tierId,
+      quantity,
+      attendeeName,
+      attendeeEmail,
+    } = req.body;
+
+    if (!stripeSessionId) {
+      return res.status(400).json({ message: 'stripeSessionId is required' });
+    }
+
+    // Deduplicate concurrent requests (e.g. React Strict Mode double-invoke)
+    if (inFlightStripeConfirms.has(stripeSessionId)) {
+      const result = await inFlightStripeConfirms.get(stripeSessionId);
+      return res.status(result.status).json(result.body);
+    }
+
+    const confirmPromise = (async () => {
+      // Idempotency: return existing booking if already confirmed
+      const existingBySession = await bookingsCollection.findOne({ stripeSessionId });
+      if (existingBySession) {
+        const ev =
+          existingBySession.eventId && ObjectId.isValid(existingBySession.eventId)
+            ? await eventsCollection.findOne({ _id: new ObjectId(existingBySession.eventId) })
+            : null;
+        return {
+          status: 200,
+          body: {
+            ...existingBySession,
+            _id: existingBySession._id.toString(),
+            eventDate: ev?.date || '',
+            eventStarts: ev?.starts || '',
+            eventVenue: ev?.venue || '',
+            eventCity: ev?.city || '',
+          },
+        };
+      }
+
+      if (!eventId || !ObjectId.isValid(eventId)) {
+        return { status: 400, body: { message: 'Invalid event ID' } };
+      }
+
+      if (attendeeEmail) {
+        const alreadyBooked = await bookingsCollection.findOne({
+          eventId: String(eventId),
+          attendeeEmail: String(attendeeEmail),
+          status: { $in: ['Paid', 'Approved', 'Completed'] },
+        });
+        if (alreadyBooked) {
+          return {
+            status: 200,
+            body: {
+              ...alreadyBooked,
+              _id: alreadyBooked._id.toString(),
+            },
+          };
+        }
+      }
+
+      const qty = Math.min(6, Math.max(1, Number(quantity) || 1));
+      const eventDoc = await eventsCollection.findOne({ _id: new ObjectId(eventId) });
+      if (!eventDoc) {
+        return { status: 404, body: { message: 'Event not found' } };
+      }
+
+      const tiers = Array.isArray(eventDoc.tiers) ? eventDoc.tiers : [];
+      const foundIndex = tiers.findIndex((t) => t.id === tierId);
+      const tierIndex = foundIndex !== -1 ? foundIndex : 0;
+      const selectedTier = tiers[tierIndex];
+
+      if (!selectedTier) {
+        return { status: 400, body: { message: 'Ticket tier not found' } };
+      }
+
+      const subtotal = (Number(selectedTier.price) || 0) * qty;
+      const serviceFee = Math.round(subtotal * 0.02);
+      const total = subtotal + serviceFee;
+
+      const code = `ASH-${Math.floor(10000 + Math.random() * 90000)}`;
+      const ticketCode = Math.random().toString(36).substring(2, 7).toUpperCase();
+      const paymentId =
+        stripePaymentIntentId || `pi_${Math.random().toString(36).substring(2, 10)}`;
+
+      const bookingDoc = {
+        code,
+        ticketCode,
+        stripeSessionId,
+        eventId: eventDoc._id.toString(),
+        eventName: eventDoc.name,
+        organizerEmail: eventDoc.organizerEmail || '',
+        attendeeName: attendeeName || 'Guest Attendee',
+        attendeeEmail: attendeeEmail || '',
+        tierId: selectedTier.id,
+        tierName: selectedTier.name,
+        quantity: qty,
+        ticketsLabel: `${qty} × ${selectedTier.name}`,
+        subtotal,
+        serviceFee,
+        total,
+        status: 'Paid',
+        createdAt: new Date(),
+      };
+
+      const bookingResult = await bookingsCollection.insertOne(bookingDoc);
+
+      tiers[tierIndex].sold = (Number(selectedTier.sold) || 0) + qty;
+      const totalSeats = tiers.reduce((sum, t) => sum + (Number(t.seats) || 0), 0);
+      const totalSold = tiers.reduce((sum, t) => sum + (Number(t.sold) || 0), 0);
+      const nextEventStatus =
+        totalSeats > 0 && totalSold >= totalSeats ? 'Sold out' : eventDoc.status;
+
+      await eventsCollection.updateOne(
+        { _id: eventDoc._id },
+        { $set: { tiers, status: nextEventStatus, updatedAt: new Date() } }
+      );
+
+      await paymentsCollection.insertOne({
+        bookingId: bookingResult.insertedId.toString(),
+        bookingCode: code,
+        paymentId,
+        stripeSessionId,
+        attendeeName: bookingDoc.attendeeName,
+        attendeeEmail: bookingDoc.attendeeEmail,
+        eventName: eventDoc.name,
+        amount: total,
+        stripeStatus: 'Succeeded',
+        bookingStatus: 'Paid',
+        createdAt: new Date(),
+      });
+
+      return {
+        status: 201,
+        body: {
+          ...bookingDoc,
+          _id: bookingResult.insertedId.toString(),
+          eventDate: eventDoc.date || '',
+          eventStarts: eventDoc.starts || '',
+          eventVenue: eventDoc.venue || '',
+          eventCity: eventDoc.city || '',
+        },
+      };
+    })();
+
+    inFlightStripeConfirms.set(stripeSessionId, confirmPromise);
+    try {
+      const result = await confirmPromise;
+      return res.status(result.status).json(result.body);
+    } finally {
+      inFlightStripeConfirms.delete(stripeSessionId);
+    }
+  } catch (error) {
+    res.status(500).json({ message: 'Failed to confirm Stripe booking', error: error.message });
   }
 });
 
@@ -758,6 +1013,92 @@ app.get('/organizer/overview', async (req, res) => {
     });
   } catch (error) {
     res.status(500).json({ message: 'Failed to load organizer overview', error: error.message });
+  }
+});
+
+app.get('/attendee/overview', async (req, res) => {
+  try {
+    const { attendeeEmail } = req.query;
+    if (!attendeeEmail) {
+      return res.status(200).json({
+        stats: {
+          upcomingBookingsCount: 0,
+          totalTickets: 0,
+          totalSpent: 0,
+          eventsAttendedCount: 0,
+        },
+        featuredBooking: null,
+        recentBookings: [],
+      });
+    }
+
+    const bookings = await bookingsCollection
+      .find({ attendeeEmail: String(attendeeEmail) })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    const eventIds = Array.from(
+      new Set(
+        bookings
+          .map((b) => b.eventId)
+          .filter((id) => id && ObjectId.isValid(id))
+      )
+    ).map((id) => new ObjectId(id));
+
+    const eventDocs = eventIds.length
+      ? await eventsCollection.find({ _id: { $in: eventIds } }).toArray()
+      : [];
+    const eventMap = new Map(eventDocs.map((e) => [e._id.toString(), e]));
+
+    const enriched = bookings.map((b) => {
+      const ev = eventMap.get(b.eventId);
+      return {
+        ...b,
+        _id: b._id.toString(),
+        eventDate: ev?.date || '',
+        eventStarts: ev?.starts || '',
+        eventVenue: ev?.venue || '',
+        eventCity: ev?.city || '',
+        posterUrl: ev?.posterUrl || '',
+        organizerName: ev?.organizerName || '',
+      };
+    });
+
+    const activeBookings = enriched.filter(
+      (b) => b.status === 'Paid' || b.status === 'Approved' || b.status === 'Pending'
+    );
+    const completedBookings = enriched.filter((b) => b.status === 'Completed');
+    const paidBookings = enriched.filter(
+      (b) => b.status === 'Paid' || b.status === 'Approved' || b.status === 'Completed'
+    );
+
+    const totalTickets = activeBookings.reduce(
+      (sum, b) => sum + (Number(b.quantity) || 1),
+      0
+    );
+    const totalSpent = paidBookings.reduce(
+      (sum, b) => sum + (Number(b.total) || 0),
+      0
+    );
+
+    const featuredBooking =
+      enriched.find((b) => b.status === 'Approved') ||
+      enriched.find((b) => b.status === 'Paid') ||
+      enriched[0] ||
+      null;
+
+    res.status(200).json({
+      stats: {
+        upcomingBookingsCount: activeBookings.length,
+        totalTickets,
+        totalSpent,
+        eventsAttendedCount: completedBookings.length,
+      },
+      featuredBooking,
+      recentBookings: enriched.slice(0, 5),
+    });
+  } catch (error) {
+    res.status(500).json({ message: 'Failed to load attendee overview', error: error.message });
   }
 });
 
