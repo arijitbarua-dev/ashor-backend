@@ -1,5 +1,6 @@
 import express from 'express';
 import cors from 'cors';
+import crypto from 'crypto';
 import 'dotenv/config';
 import { MongoClient, ObjectId } from 'mongodb';
 
@@ -9,6 +10,11 @@ const port = process.env.PORT || process.env.port || 5000;
 // middleware
 app.use(express.json({ limit: '10mb' }));
 app.use(cors());
+
+const myLogger = (req, res, next) => {
+  console.log("Now hitting api", req.url, req.headers)
+  next();
+}
 
 // MongoDB
 const client = new MongoClient(process.env.MONGODB_URL);
@@ -26,19 +32,196 @@ export async function connectToMongoDB() {
 const connectedClient = await connectToMongoDB();
 const database = connectedClient.db("ashor");
 const userCollection = database.collection("user");
+const sessionCollection = database.collection("session");
 const eventsCollection = database.collection("events");
 const bookingsCollection = database.collection("bookings");
 const paymentsCollection = database.collection("payments");
 const inFlightStripeConfirms = new Map();
 
+const JWT_SECRET =
+  process.env.JWT_SECRET ||
+  process.env.BETTER_AUTH_SECRET ||
+  "ashor-jwt-secret-key";
+
+function base64UrlEncode(input) {
+  return Buffer.from(input)
+    .toString("base64")
+    .replace(/=/g, "")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
+}
+
+function base64UrlDecode(input) {
+  const padded = input.replace(/-/g, "+").replace(/_/g, "/");
+  const padLen = (4 - (padded.length % 4)) % 4;
+  return Buffer.from(padded + "=".repeat(padLen), "base64").toString("utf8");
+}
+
+function signJwt(payload, expiresInSeconds = 60 * 60 * 24 * 7) {
+  const header = base64UrlEncode(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const now = Math.floor(Date.now() / 1000);
+  const body = base64UrlEncode(
+    JSON.stringify({ ...payload, iat: now, exp: now + expiresInSeconds })
+  );
+  const signature = crypto
+    .createHmac("sha256", JWT_SECRET)
+    .update(`${header}.${body}`)
+    .digest("base64")
+    .replace(/=/g, "")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
+  return `${header}.${body}.${signature}`;
+}
+
+function verifyJwt(token) {
+  const parts = String(token || "").split(".");
+  if (parts.length !== 3) return null;
+  const [header, body, sig] = parts;
+  const expectedSig = crypto
+    .createHmac("sha256", JWT_SECRET)
+    .update(`${header}.${body}`)
+    .digest("base64")
+    .replace(/=/g, "")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
+
+  if (sig.length !== expectedSig.length) return null;
+  if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expectedSig))) {
+    return null;
+  }
+
+  const payload = JSON.parse(base64UrlDecode(body));
+  if (payload.exp && payload.exp < Math.floor(Date.now() / 1000)) {
+    return null;
+  }
+  return payload;
+}
+
+async function findUserByIdentity(userId, email) {
+  if (userId) {
+    const byId = ObjectId.isValid(userId)
+      ? await userCollection.findOne({ _id: new ObjectId(userId) })
+      : await userCollection.findOne({ id: String(userId) });
+    if (byId) return byId;
+  }
+  if (email) {
+    return await userCollection.findOne({ email: String(email) });
+  }
+  return null;
+}
+
 app.get('/', (req, res) => {
   res.send('Hello World!');
 });
 
+// Issue a signed JWT from a valid Better Auth session token (or email)
+app.post('/jwt', myLogger, async (req, res) => {
+  try {
+    const { sessionToken, email } = req.body || {};
+    let user = null;
+
+    if (sessionToken) {
+      const session = await sessionCollection.findOne({ token: String(sessionToken) });
+      if (!session) {
+        return res.status(401).json({ status: 401, message: 'Invalid session' });
+      }
+      if (session.expiresAt && new Date(session.expiresAt).getTime() < Date.now()) {
+        return res.status(401).json({ status: 401, message: 'Session expired' });
+      }
+      user = await findUserByIdentity(session.userId, email);
+    } else if (email) {
+      user = await findUserByIdentity(null, email);
+    }
+
+    if (!user) {
+      return res.status(401).json({ status: 401, message: 'Unauthorized' });
+    }
+    if (user.status === 'Blocked') {
+      return res.status(403).json({ status: 403, message: 'Account is blocked' });
+    }
+
+    const role = (user.role || 'attendee').toLowerCase();
+    const token = signJwt({
+      sub: user._id.toString(),
+      email: user.email,
+      name: user.name,
+      role,
+    });
+
+    res.status(200).json({ token, role });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ status: 500, message: 'Failed to issue token' });
+  }
+});
+
+// Auth middleware: verifies Bearer JWT (with Better Auth session token fallback)
+const verifyToken = async (req, res, next) => {
+  try {
+    const authHeader = req.headers.authorization;
+    const token = authHeader && authHeader.startsWith('Bearer ')
+      ? authHeader.split(' ')[1]
+      : null;
+
+    if (!token) {
+      return res.status(401).send({ status: 401, message: "Unauthorized" });
+    }
+
+    let user = null;
+    const jwtPayload = verifyJwt(token);
+
+    if (jwtPayload) {
+      user = await findUserByIdentity(jwtPayload.sub, jwtPayload.email);
+    } else {
+      const session = await sessionCollection.findOne({ token });
+      if (!session) {
+        return res.status(401).send({ status: 401, message: "Unauthorized" });
+      }
+      if (session.expiresAt && new Date(session.expiresAt).getTime() < Date.now()) {
+        return res.status(401).send({ status: 401, message: "Session expired" });
+      }
+      user = await findUserByIdentity(session.userId, null);
+    }
+
+    if (!user) {
+      return res.status(401).send({ status: 401, message: "Unauthorized" });
+    }
+    if (user.status === 'Blocked') {
+      return res.status(403).send({ status: 403, message: "Account is blocked" });
+    }
+
+    req.user = {
+      ...user,
+      _id: user._id.toString(),
+      role: (user.role || 'attendee').toLowerCase(),
+    };
+    next();
+  } catch (err) {
+    console.error(err);
+    res.status(500).send({ status: 500, message: "Authentication failed" });
+  }
+};
+
+// Role-checking middlewares
+const verifyRole = (...allowedRoles) => (req, res, next) => {
+  const userRole = (req.user?.role || '').toLowerCase();
+  if (!allowedRoles.includes(userRole)) {
+    return res.status(403).send({
+      status: 403,
+      message: `Forbidden: requires ${allowedRoles.join(' or ')} role`,
+    });
+  }
+  next();
+};
+
+const verifyAdmin = verifyRole('admin');
+const verifyOrganizer = verifyRole('organizer');
+const verifyAttendee = verifyRole('attendee');
+
 // ========================
 // USERS ENDPOINTS
 // ========================
-app.get('/users', async (req, res) => {
+app.get('/users', myLogger, verifyToken, verifyAdmin, async (req, res) => {
   try {
     const { search, role, status } = req.query;
     const query = {};
@@ -125,7 +308,7 @@ app.get('/users', async (req, res) => {
   }
 });
 
-app.patch('/users/:id', async (req, res) => {
+app.patch('/users/:id', myLogger, verifyToken, verifyAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     if (!ObjectId.isValid(id)) {
@@ -185,7 +368,15 @@ function normalizeEvent(doc) {
   };
 }
 
-app.get('/events', async (req, res) => {
+app.get('/events', myLogger, async (req, res, next) => {
+  if (req.query.publicOnly === 'true') return next();
+  return verifyToken(req, res, () => {
+    if (req.user.role === 'attendee') {
+      return res.status(403).json({ status: 403, message: 'Forbidden' });
+    }
+    next();
+  });
+}, async (req, res) => {
   try {
     const {
       status,
@@ -245,7 +436,15 @@ app.get('/events', async (req, res) => {
   }
 });
 
-app.get('/events/:id', async (req, res) => {
+app.get('/events/:id', myLogger, async (req, res, next) => {
+  if (req.query.publicOnly === 'true') return next();
+  return verifyToken(req, res, () => {
+    if (req.user.role === 'attendee') {
+      return res.status(403).json({ status: 403, message: 'Forbidden' });
+    }
+    next();
+  });
+}, async (req, res) => {
   try {
     const { id } = req.params;
     if (!ObjectId.isValid(id)) {
@@ -268,7 +467,7 @@ app.get('/events/:id', async (req, res) => {
   }
 });
 
-app.post('/events', async (req, res) => {
+app.post('/events', myLogger, verifyToken, verifyOrganizer, async (req, res) => {
   try {
     const {
       name,
@@ -322,7 +521,7 @@ app.post('/events', async (req, res) => {
   }
 });
 
-app.patch('/events/:id', async (req, res) => {
+app.patch('/events/:id', myLogger, verifyToken, verifyRole('organizer', 'admin'), async (req, res) => {
   try {
     const { id } = req.params;
     if (!ObjectId.isValid(id)) {
@@ -391,7 +590,7 @@ app.patch('/events/:id', async (req, res) => {
   }
 });
 
-app.delete('/events/:id', async (req, res) => {
+app.delete('/events/:id', myLogger, verifyToken, verifyOrganizer, async (req, res) => {
   try {
     const { id } = req.params;
     if (!ObjectId.isValid(id)) {
@@ -420,7 +619,7 @@ app.delete('/events/:id', async (req, res) => {
 // ========================
 // BOOKINGS & PAYMENTS ENDPOINTS
 // ========================
-app.get('/bookings', async (req, res) => {
+app.get('/bookings', myLogger, verifyToken, async (req, res) => {
   try {
     const { search, event, status, organizerEmail, attendeeEmail } = req.query;
     const query = {};
@@ -470,7 +669,7 @@ app.get('/bookings', async (req, res) => {
   }
 });
 
-app.get('/bookings/check-existing', async (req, res) => {
+app.get('/bookings/check-existing', myLogger, verifyToken, async (req, res) => {
   try {
     const { eventId, attendeeEmail } = req.query;
     if (!eventId || !attendeeEmail) {
@@ -490,7 +689,7 @@ app.get('/bookings/check-existing', async (req, res) => {
   }
 });
 
-app.get('/bookings/:id', async (req, res) => {
+app.get('/bookings/:id', myLogger, verifyToken, async (req, res) => {
   try {
     const { id } = req.params;
     if (!ObjectId.isValid(id)) {
@@ -520,7 +719,7 @@ app.get('/bookings/:id', async (req, res) => {
   }
 });
 
-app.post('/bookings', async (req, res) => {
+app.post('/bookings', myLogger, verifyToken, verifyAttendee, async (req, res) => {
   try {
     const {
       eventId,
@@ -630,7 +829,7 @@ app.post('/bookings', async (req, res) => {
   }
 });
 
-app.post('/bookings/stripe-confirm', async (req, res) => {
+app.post('/bookings/stripe-confirm', myLogger, verifyToken, async (req, res) => {
   try {
     const {
       stripeSessionId,
@@ -790,7 +989,7 @@ app.post('/bookings/stripe-confirm', async (req, res) => {
   }
 });
 
-app.patch('/bookings/:id', async (req, res) => {
+app.patch('/bookings/:id', myLogger, verifyToken, async (req, res) => {
   try {
     const { id } = req.params;
     const { status } = req.body;
@@ -819,7 +1018,7 @@ app.patch('/bookings/:id', async (req, res) => {
   }
 });
 
-app.post('/bookings/check-in', async (req, res) => {
+app.post('/bookings/check-in', myLogger, verifyToken, verifyOrganizer, async (req, res) => {
   try {
     const code = String(req.body.ticketCode || '').trim().toUpperCase();
     if (!code) {
@@ -846,7 +1045,7 @@ app.post('/bookings/check-in', async (req, res) => {
   }
 });
 
-app.get('/payments', async (req, res) => {
+app.get('/payments', myLogger, verifyToken, verifyAdmin, async (req, res) => {
   try {
     const { search, stripeStatus } = req.query;
     const query = {};
@@ -889,7 +1088,7 @@ app.get('/payments', async (req, res) => {
 // ========================
 // DASHBOARD OVERVIEW AGGREGATIONS
 // ========================
-app.get('/admin/overview', async (req, res) => {
+app.get('/admin/overview', myLogger, verifyToken, verifyAdmin, async (req, res) => {
   try {
     const [users, eventDocs, bookings, payments] = await Promise.all([
       userCollection.find().toArray(),
@@ -955,7 +1154,7 @@ app.get('/admin/overview', async (req, res) => {
   }
 });
 
-app.get('/organizer/overview', async (req, res) => {
+app.get('/organizer/overview', myLogger, verifyToken, verifyOrganizer, async (req, res) => {
   try {
     const { organizerEmail } = req.query;
     const eventQuery = organizerEmail ? { organizerEmail } : {};
@@ -1016,7 +1215,7 @@ app.get('/organizer/overview', async (req, res) => {
   }
 });
 
-app.get('/attendee/overview', async (req, res) => {
+app.get('/attendee/overview', myLogger, verifyToken, verifyAttendee, async (req, res) => {
   try {
     const { attendeeEmail } = req.query;
     if (!attendeeEmail) {
